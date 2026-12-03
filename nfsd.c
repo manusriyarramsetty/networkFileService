@@ -1,5 +1,101 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>      // memchr, memcpy, memmove, strcmp
+#include <errno.h>       // errno, EINTR
+#include <limits.h>      // INT_MAX
+#include <unistd.h>      // read, write, close
+#include <fcntl.h>       // open, O_RDONLY, O_DIRECTORY
+#include <signal.h>      // signal, SIGPIPE, SIG_IGN
+#include <pthread.h>     // pthread_create, pthread_detach
+#include <sys/types.h>   // ssize_t and other system types
+#include <sys/socket.h>  // socket, bind, listen, accept, setsockopt
+#include <netdb.h>    // getaddrinfo, freeaddrinfo, struct addrinfo
+
+
+//fixed values for testing   @anaajesh --> pretty sure all of these match documentation but we can alter for testing purposes
+#define MAX_CONNECTIONS 10
+#define BACKLOG 16  //the backlog connections that OS will allow to queue up before refusing new connections
+#define INITIAL_BUFFER_SIZE 1024
+#define MAX_MESSAGE_SIZE (64*1024*1024) //64MB
+#define MAX_NAME_LENGTH 255 // linux doesnt accept longer 
+#define MAX_DIGITS 32 //leading zeros are allowed 
+
+static int dirfd = -1;  //holds the directory file descriptor
+
+struct msg{
+    char type[3]; //LI,OP,...
+    char mode; //R,W
+    int fd;
+    long count; //RE:bytes requested; WR:number of data bytes
+    char name[MAX_NAME_LENGTH + 1]; //+1 for null terminator
+    const char *data; //for write only points into the data buffer
+};
+
+struct client{
+    int sockfd; 
+    char *buffer; 
+    size_t len; 
+    size_t capacity; 
+}; //ts was straight autofill so dk if it is correct yet  
+
+//------SENDING THE REPLIES----
+
+static int write_all(int fd, const void *buf, size_t n){
+    const char *ptr = buf;//--> walking through the buffer with a pointer
+    while (n > 0) {
+        ssize_t written = write(fd, ptr, n);
+        if (written < 0) {
+            if (errno == EINTR) {
+                continue; //tetrying on interrupt bc prgram sometimes gets interrupted by signals
+            }
+            return -1; //error
+        }
+        ptr += written;
+        n -= (size_t)written;
+    }
+    return 0; // if it gets to this points its jsut assumes that everythign went smothly 
+}
+
+//send OK|
+static int send_OK(struct client *client) {
+    const char *msg = "OK|";
+    return write_all(client->sockfd, msg, strlen(msg));
+}
+
+//SEND ERR|<error message>|
+static int send_ERROR(struct client *client, const char *code){
+    char out[16];
+    int n = snprintf(out, sizeof(out), "ERR|%s|", code);
+    return write_all(client->sockfd, out, strlen(n));
+}
+
+//send TX|<len>|<body>
+static int send_TX(struct client *client, const char *data, size_t len) {
+    char header[32];
+    int n = snprintf(header, sizeof(header), "TX|%zu|", len);
+    if (write_all(client->sockfd, header, (size_t)n) < 0) return -1; 
+    if (write_all(client->sockfd, data, len) < 0) return -1;
+    return write_all (client->sockfd, "|", 1);
+}
+
+//getting the messages out of the recieved buffer
+static int read_field(const char *buf, size_t len, size_t *pos, size_t maxlen, const char **start, size_t *flen){
+    const char *s = buf + *pos;
+    const availible = len - *pos;
+    size_t limit = availible < maxlen+1 ? availible : maxlen+1; 
+    const char *bar = memchr(s, '|', limit);
+    if (bar = NULL){
+        return availible > maxlen ? -1 : 0;    
+    }
+    *start = s;
+    *flen = (size_t)(bar - s);
+    *pos += *flen + 1; 
+    return 1; //success
+}
+
+
 
 int main(int argc, char *argv[]) {
 
