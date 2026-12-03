@@ -95,6 +95,91 @@ static int read_field(const char *buf, size_t len, size_t *pos, size_t maxlen, c
     return 1; //success
 }
 
+//gettign the next frild and stop parsing if its incomplete or invalid 
+#define NEXT_FIELD(maxlen)                                                  \
+    do {                                                                    \
+        int r_ = read_field(c->buffer, c->len, &pos, (maxlen), &f, &n);     \
+        if (r_ != 1) return r_;                                             \
+    } while (0)
+    
+// tries to pull a complete message from the front of c->buf.
+// Returns  1  message parsed into *m; *used = how many bytes it occupied
+//          0  the buffer holds only part of a message: read more first
+//         -1  the bytes at the front are not a legal message
+static int parse_message(struct client *c, struct msg *m, size_t *used) {
+    size_t pos = 0; // field parsing position
+    const char *f;  // pointer to start of field
+    size_t n;       // length of field
+    long num;             
+
+    NEXT_FIELD(2); 
+    if(n != 2) return -1; //always has to be exactly 2 chars for the type
+    memcpy(m->type, f, 2);
+    m->type[2] = '\0'; 
+    if (strcmp(m->type, "LI") == 0) {
+        //nothign to do here
+    }
+    else if (strcmp(m->type, "OP") == 0) {
+        NEXT_FIELD(1);
+        if (n != 1 || (f[0] != 'R' && f[0] != 'W')) 
+            return -1;
+        m->mode = f[0]; 
+        NEXT_FIELD(MAX_DIGITS);
+        if (parse_number(f, n, INT_MAX, &num) < 0) return -1;
+        m->fd = (int)num;
+        NEXT_FIELD(MAX_NAME_LENGTH);
+        if (n == 0 || memchr(f, '/', n) || memchr(f, '\0', n))
+            return -1;
+        memcpy(m->name, f, n);
+        m->name[n] = '\0';
+    }else if (strcmp(m->type, "CL") == 0) {
+        NEXT_FIELD(MAX_DIGITS);
+        if (parse_number(f, n, INT_MAX, &num) < 0) 
+            return -1;
+        m->fd = (int)num;
+    }else if (strcmp(m->type, "RE") == 0) {
+        NEXT_FIELD(MAX_DIGITS);
+        if (parse_number(f, n, INT_MAX, &num) < 0)
+            return -1;
+        m->fd = (int)num;
+        NEXT_FIELD(MAX_DIGITS);
+        if (parse_number(f, n, LONG_MAX, &num) < 0)
+            return -1;
+        m->count = num;
+    }else if (strcmp(m->type, "WR") == 0) {
+        NEXT_FIELD(MAX_DIGITS);
+        if (parse_number(f, n, MAX_MESSAGE_SIZE, &num) < 0)
+            return -1;
+        m->fd = (int)num;
+        NEXT_FIELD(MAX_DIGITS);
+        if (parse_number(f, n, LONG_MAX, &num) < 0)
+            return -1;
+        m->count = num;
+        if (c->len - pos < (size_t)m->count + 1)
+            return 0; //incomplete message
+        m->data = c->buffer + pos;
+        if(c->buffer[pos + m->count] != '|')
+            return -1; //invalid message
+        pos += (size_t)m->count + 1;
+    }else{
+        return -1; //invalid message type
+    }
+    *used = pos;
+    return 1; //success
+}
+
+static void consume(struct client *c, size_t used) {
+    if (used < c->len) {
+        memmove(c->buffer, c->buffer + used, c->len - used);
+    }
+    c->len -= used;
+}
+
+// Doubling the buffer when it is full. Returns 0 if success, -1 if the message too large or memory runs out
+static int grow(struct client *c) {
+    //still needed to do this 
+    
+}
 
 
 int main(int argc, char *argv[]) {
