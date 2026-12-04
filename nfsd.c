@@ -14,6 +14,7 @@
 #include <sys/socket.h>  // socket, bind, listen, accept, setsockopt
 #include <netdb.h>       // getaddrinfo, freeaddrinfo, struct addrinfo
 #include <dirent.h>      // DIR, fdopendir, readdir, closedir
+#include <sys/stat.h>    // struct stat, fstat, S_ISREG
 #include <stdint.h>      // SIZE_MAX
 
 /*hello manusri. okay, so far, i set up the server so it can start on a specified port, 
@@ -50,10 +51,6 @@ static pthread_mutex_t client_mutex = PTHREAD_MUTEX_INITIALIZER; //for counting 
 static int active_connections = 0;
 
 static int directory_fd = -1;  //holds the directory file descriptor
-
-//for receiving client requests
-static pthread_mutex_t client_mutex = PTHREAD_MUTEX_INITIALIZER;
-static int active_connections = 0;
 
 struct msg{
     char type[3]; //LI,OP,...
@@ -423,7 +420,103 @@ static int add_open(struct client *c, int client_fd, int real_fd, char mode, con
     f->mode = mode;
     strcpy(f->name, name);
     return 0;
-} // 433
+} 
+
+//clsoe the entry in the table and delte it from the clients table
+static void close_open(struct client *c, struct open_file *f) {
+    close(f->real_fd);
+    release_file(f->name, f->mode);
+    *f = c->files[c->nfiles - 1];
+    c->nfiles--;
+}
+
+// OP|mode|fd|name| 
+static int open_file(struct client *c, struct msg *m) {
+    // if the client uses this same descriptor number for another file
+    if (find_open(c, m->fd) != NULL) {
+        return send_ERROR(c, ERR_MALFORMED);
+    } 
+    //reserve our access
+    const char *err = acquire_file(m->name, m->mode);
+    if (err != NULL) {
+        return send_ERROR(c, err);
+    }
+    int real_fd;
+    if (m->mode == 'R') {
+        real_fd = openat(directory_fd, m->name, O_RDONLY);
+    } else {
+        real_fd = openat(directory_fd, m->name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    }
+    if (real_fd < 0) {
+        int saved = errno;
+        release_file(m->name, m->mode);
+        return send_ERROR(c, saved == ENOENT ? ERR_NOT_FOUND : ERR_FILE_UNKNOWN);
+    }
+    // only regular files should be opened not random directories like "." or "..")
+    struct stat st;
+    if (fstat(real_fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+        close(real_fd);
+        release_file(m->name, m->mode);
+        return send_ERROR(c, ERR_FILE_UNKNOWN);
+    }
+    if (add_open(c, m->fd, real_fd, m->mode, m->name) < 0) {
+        close(real_fd);
+        release_file(m->name, m->mode);
+        return send_ERROR(c, ERR_UNKNOWN);
+    }
+    return send_OK(c);
+}
+
+// CL|fd|
+static int close_file(struct client *c, struct msg *m) {
+    struct open_file *f = find_open(c, m->fd);
+    if (f == NULL) {
+        return send_ERROR(c, ERR_NOT_OPEN);
+    }
+    close_open(c, f);
+    return send_OK(c);
+}
+
+// RE|fd|count|
+static int read_file(struct client *c, struct msg *m) {
+    struct open_file *f = find_open(c, m->fd);
+    if (f == NULL || f->mode != 'R') {
+        return send_ERROR(c, ERR_NOT_OPEN);
+    }
+    size_t want = (size_t)m->count;
+    if (want > MAX_MESSAGE_SIZE) want = MAX_MESSAGE_SIZE;
+    char *data = malloc(want > 0 ? want : 1);
+    if (data == NULL) {
+        return send_ERROR(c, ERR_UNKNOWN);
+    }
+    size_t got = 0;
+    while (got < want) {
+        ssize_t r = read(f->real_fd, data + got, want - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            free(data);
+            return send_ERROR(c, ERR_FILE_UNKNOWN);
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    int result = send_TX(c, data, got); 
+    free(data);
+    return result;
+}
+
+// WR|fd|len|data|
+static int write_file(struct client *c, struct msg *m) {
+    struct open_file *f = find_open(c, m->fd);
+    if (f == NULL || f->mode != 'W') {
+        return send_ERROR(c, ERR_NOT_OPEN);
+    }
+    if (write_all(f->real_fd, m->data, (size_t)m->count) < 0) {
+        return send_ERROR(c, ERR_FILE_UNKNOWN);
+    }
+    return send_OK(c);
+}
+
 
 static int list_directory(struct client *c) {
     int copy_fd = openat(directory_fd, ".", O_RDONLY | O_DIRECTORY);
@@ -519,6 +612,15 @@ static int list_directory(struct client *c) {
     free(listing);
 
     return result;
+}
+
+//calling handler for one parsed message 
+static int dispatch(struct client *c, struct msg *m) {
+    if (strcmp(m->type, "LI") == 0) return list_directory(c);
+    if (strcmp(m->type, "OP") == 0) return open_file(c, m);
+    if (strcmp(m->type, "CL") == 0) return close_file(c, m);
+    if (strcmp(m->type, "RE") == 0) return read_file(c, m);
+    return write_file(c, m);
 }
 
 static void *handle_client(void *arg) {
