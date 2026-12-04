@@ -13,7 +13,8 @@
 #include <sys/types.h>   // ssize_t and other system types
 #include <sys/socket.h>  // socket, bind, listen, accept, setsockopt
 #include <netdb.h>       // getaddrinfo, freeaddrinfo, struct addrinfo
-
+#include <dirent.h>      // DIR, fdopendir, readdir, closedir
+#include <stdint.h>      // SIZE_MAX
 
 //fixed values for testing   @anaajesh --> pretty sure all of these match documentation but we can alter for testing purposes
 #define MAX_CONNECTIONS 10
@@ -25,6 +26,10 @@
 #define MAX_BUFFER_SIZE (MAX_MESSAGE_SIZE + 2 * MAX_DIGITS + 16) //for grow
 
 static int directory_fd = -1;  //holds the directory file descriptor
+
+//for receiving client requests
+static pthread_mutex_t client_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int active_connections = 0;
 
 struct msg{
     char type[3]; //LI,OP,...
@@ -276,6 +281,177 @@ static int grow(struct client *c) {
     return 0;
 }
 
+static int list_directory(struct client *c) {
+    int copy_fd = openat(directory_fd, ".", O_RDONLY | O_DIRECTORY);
+
+    if (copy_fd < 0) {
+        return send_ERROR(c, "10");
+    }
+
+    DIR *dir = fdopendir(copy_fd);
+
+    if (dir == NULL) {
+        close(copy_fd);
+        return send_ERROR(c, "10");
+    }
+
+    char *listing = NULL;
+    size_t len = 0;
+    size_t capacity = 0;
+
+    struct dirent *entry;
+
+    while (1) {
+        errno = 0;
+        entry = readdir(dir);
+
+        if (entry == NULL) {
+            if (errno != 0) {
+                free(listing);
+                closedir(dir);
+                return send_ERROR(c, "10");
+            }
+            break;
+        }
+
+        if (strcmp(entry->d_name, ".") == 0 ||
+            strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+
+        size_t name_len = strlen(entry->d_name);
+
+        if (len > SIZE_MAX - 3 || name_len > SIZE_MAX - len - 3) {
+            free(listing);
+            closedir(dir);
+            return send_ERROR(c, "10");
+        }
+
+        size_t needed = len + name_len + 3;
+
+        if (needed > capacity) {
+            size_t new_capacity;
+
+            if (capacity == 0) {
+                new_capacity = INITIAL_BUFFER_SIZE;
+            }
+            else if (capacity > SIZE_MAX / 2) {
+                new_capacity = needed;
+            }
+            else {
+                new_capacity = capacity * 2;
+            }
+
+            if (new_capacity < needed) {
+                new_capacity = needed;
+            }
+
+            char *temp = realloc(listing, new_capacity);
+
+            if (temp == NULL) {
+                free(listing);
+                closedir(dir);
+                return send_ERROR(c, "10");
+            }
+
+            listing = temp;
+            capacity = new_capacity;
+        }
+
+        // '-' means the file is not currently open
+        listing[len++] = '-';
+        listing[len++] = ' ';
+
+        memcpy(listing + len, entry->d_name, name_len);
+        len += name_len;
+
+        listing[len++] = '\n';
+    }
+
+    closedir(dir);
+
+    int result = send_TX(c, listing, len);
+
+    free(listing);
+
+    return result;
+}
+
+static void *handle_client(void *arg) {
+    int client_fd = *(int *)arg;
+    free(arg);
+
+    struct client c;
+    memset(&c, 0, sizeof(c));
+    c.sockfd = client_fd;
+
+    while (1) {
+        //make sure there is room in the buffer
+        if (c.len == c.capacity) {
+            if (grow(&c) < 0) {
+                send_ERROR(&c, "01");
+                break;
+            }
+        }
+
+        //receive data from the client
+        ssize_t received = read(c.sockfd, c.buffer + c.len,
+                                c.capacity - c.len);
+
+        if (received < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+
+        if (received == 0) {
+            break;
+        }
+
+        c.len += (size_t)received;
+
+        //process complete messages in the buffer
+        while (c.len > 0) {
+            struct msg m;
+            size_t used = 0;
+
+            int result = parse_message(&c, &m, &used);
+
+            if (result == 0) {
+                break; //need more data
+            }
+
+            if (result < 0) {
+                send_ERROR(&c, "01");
+                goto cleanup;
+            }
+
+            if (strcmp(m.type, "LI") == 0) {
+                if (list_directory(&c) < 0) {
+                    goto cleanup;
+                }
+            } else {
+                printf("Received request: %s\n", m.type);
+                fflush(stdout);
+            }
+
+            consume(&c, used);
+
+        }
+    }
+
+cleanup:
+    free(c.buffer);
+    close(c.sockfd);
+
+    pthread_mutex_lock(&client_mutex);
+    active_connections--;
+    pthread_mutex_unlock(&client_mutex);
+
+    return NULL;
+}
+
 int main(int argc, char *argv[]) {
 
     //correct num of arrs
@@ -368,6 +544,7 @@ int main(int argc, char *argv[]) {
     fflush(stdout);
 
     //temporarily accept and close connections while testing
+    //accept incoming client connections
     while (1) {
         int client_fd = accept(listener_fd, NULL, NULL);
 
@@ -380,7 +557,48 @@ int main(int argc, char *argv[]) {
             break;
         }
 
-        close(client_fd);
+        pthread_mutex_lock(&client_mutex);
+
+        if (active_connections >= MAX_CONNECTIONS) {
+            pthread_mutex_unlock(&client_mutex);
+            close(client_fd);
+            continue;
+        }
+
+        active_connections++;
+
+        pthread_mutex_unlock(&client_mutex);
+
+        int *client_arg = malloc(sizeof(int));
+
+        if (client_arg == NULL) {
+            pthread_mutex_lock(&client_mutex);
+            active_connections--;
+            pthread_mutex_unlock(&client_mutex);
+
+            close(client_fd);
+            continue;
+        }
+
+        *client_arg = client_fd;
+
+        pthread_t thread;
+        int status = pthread_create(&thread, NULL, handle_client, client_arg);
+
+        if (status != 0) {
+            fprintf(stderr, "pthread_create: %s\n", strerror(status));
+
+            free(client_arg);
+            close(client_fd);
+
+            pthread_mutex_lock(&client_mutex);
+            active_connections--;
+            pthread_mutex_unlock(&client_mutex);
+
+            continue;
+        }
+
+        pthread_detach(thread);
     }
 
     close(listener_fd);
