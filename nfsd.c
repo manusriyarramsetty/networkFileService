@@ -38,6 +38,17 @@
 #define MAX_DIGITS 32 //leading zeros are allowed
 #define MAX_BUFFER_SIZE (MAX_MESSAGE_SIZE + 2 * MAX_DIGITS + 16) //for grow
 
+#define ERR_UNKNOWN        "00" 
+#define ERR_MALFORMED      "01" 
+#define ERR_FILE_UNKNOWN   "10" 
+#define ERR_NOT_FOUND      "11" 
+#define ERR_NOT_OPEN       "12" 
+#define ERR_OPEN_READING   "13" 
+#define ERR_OPEN_WRITING   "14"
+
+static pthread_mutex_t client_mutex = PTHREAD_MUTEX_INITIALIZER; //for counting number of connected clients 
+static int active_connections = 0;
+
 static int directory_fd = -1;  //holds the directory file descriptor
 
 //for receiving client requests
@@ -53,12 +64,33 @@ struct msg{
     const char *data; //for write only points into the data buffer
 };
 
+struct open_file { 
+    int client_fd;      
+    int real_fd;   
+    char mode; 
+    char name[MAX_NAME_LENGTH + 1]; 
+}; 
+
 struct client{
-    int sockfd;
-    char *buffer;
+    int sockfd;   
+    char *buffer;   
     size_t len;
-    size_t capacity;
-}; //ts was straight autofill so dk if it is correct yet
+    size_t capacity;        
+    struct open_file *files;
+    size_t nfiles;
+    size_t files_cap;
+}; 
+
+struct file_state {
+    int readers;
+    int writers;
+    int writer; // 0 if not open for writing, 1 if open for writing
+    struct file_state *next;  
+    char name[MAX_NAME_LENGTH + 1]; 
+};
+
+static pthread_mutex_t files_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct file_state *open_files = NULL;
 
 //------SENDING THE REPLIES----
 
@@ -264,6 +296,7 @@ static int grow(struct client *c) {
         return -1;
     }
 
+    
     //make sure buffer dont blow tf up
     if (c->capacity >= MAX_BUFFER_SIZE) {
         return -1;
@@ -293,6 +326,104 @@ static int grow(struct client *c) {
 
     return 0;
 }
+
+//finding a files entry in the big table 
+//the caller has to hold files_mutex before calling this function for thread safety.
+static struct file_state *find_state(const char *name) {
+    for (struct file_state *s = open_files; s != NULL; s = s->next) {
+        if (strcmp(s->name, name) == 0) return s;
+    }
+    return NULL;
+}
+
+//trying to register that a client is opening a file. 
+//If the file is already open for writing or if the client is trying to open it for writing while it is already open for reading = error code 
+//else it registers the new open state and returns NULL for success 
+//again caller needs to hold files_mutex before calling 
+static const char *acquire_file(const char *name, char mode) {
+    const char *err = NULL;
+    pthread_mutex_lock(&files_mutex);
+    struct file_state *s = find_state(name);
+    if (s != NULL && s->writer) {
+        err = ERR_OPEN_WRITING;
+    } else if (mode == 'W' && s != NULL && s->readers > 0) {
+        err = ERR_OPEN_READING;
+    } else {
+        if (s == NULL) {
+            s = calloc(1, sizeof(*s));
+            if (s == NULL) {
+                err = ERR_UNKNOWN;
+            } else {
+                strcpy(s->name, name);
+                s->next = open_files;
+                open_files = s;
+            }
+        }
+        if (err == NULL) {
+            if (mode == 'R') s->readers++;
+            else s->writer = 1;
+        }
+    }
+    pthread_mutex_unlock(&files_mutex);
+    return err;
+}
+
+// if a client closed `name`, which it had open in `mode`
+static void release_file(const char *name, char mode) {
+    pthread_mutex_lock(&files_mutex);
+    struct file_state **link = &open_files;
+    while (*link != NULL && strcmp((*link)->name, name) != 0) {
+        link = &(*link)->next;
+    }
+    struct file_state *s = *link;
+    if (s != NULL) {
+        if (mode == 'R') s->readers--;
+        else s->writer = 0;
+        if (s->readers == 0 && !s->writer) {
+            *link = s->next;
+            free(s);
+        }
+    }
+    pthread_mutex_unlock(&files_mutex);
+}
+
+//'w' open for writing 'r' open for reading '-' not open
+static char file_status(const char *name) {
+    char status = '-';
+    pthread_mutex_lock(&files_mutex);
+    struct file_state *s = find_state(name);
+    if (s != NULL) {
+        if (s->writer) status = 'w';
+        else if (s->readers > 0) status = 'r';
+    }
+    pthread_mutex_unlock(&files_mutex);
+    return status;
+}
+
+//each clients own status and table 
+static struct open_file *find_open(struct client *c, int client_fd) {
+    for (size_t i = 0; i < c->nfiles; i++) {
+        if (c->files[i].client_fd == client_fd) return &c->files[i];
+    }
+    return NULL;
+}
+
+//dd an entry to the clients table 0 = ok -1 = no memory
+static int add_open(struct client *c, int client_fd, int real_fd, char mode, const char *name) {
+    if (c->nfiles == c->files_cap) {
+        size_t new_cap = c->files_cap == 0 ? 8 : c->files_cap * 2;
+        struct open_file *temp = realloc(c->files, new_cap * sizeof(*temp));
+        if (temp == NULL) return -1;
+        c->files = temp;
+        c->files_cap = new_cap;
+    }
+    struct open_file *f = &c->files[c->nfiles++];
+    f->client_fd = client_fd;
+    f->real_fd = real_fd;
+    f->mode = mode;
+    strcpy(f->name, name);
+    return 0;
+} // 433
 
 static int list_directory(struct client *c) {
     int copy_fd = openat(directory_fd, ".", O_RDONLY | O_DIRECTORY);
