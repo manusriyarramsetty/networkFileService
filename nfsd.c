@@ -101,6 +101,40 @@ static int read_field(const char *buf, size_t len, size_t *pos, size_t maxlen, c
         int r_ = read_field(c->buffer, c->len, &pos, (maxlen), &f, &n);     \
         if (r_ != 1) return r_;                                             \
     } while (0)
+
+
+
+static int parse_number(const char *s, size_t n, long max, long *out) {
+
+    // Reject empty fields or invalid arguments
+    if (n == 0 || s == NULL || out == NULL || max < 0) {
+        return -1;
+    }
+
+    long value = 0;
+
+    for (size_t i = 0; i < n; i++) {
+
+        //make sure the character is a digit
+        if (s[i] < '0' || s[i] > '9') {
+            return -1;
+        }
+
+        int digit = s[i] - '0';
+
+        if (value > max / 10 ||
+            (value == max / 10 && digit > max % 10)) {
+            return -1;
+        }
+        value = value * 10 + digit;
+    }
+
+    // Store the final result
+    *out = value;
+
+    return 0;
+}
+
     
 // tries to pull a complete message from the front of c->buf.
 // Returns  1  message parsed into *m; *used = how many bytes it occupied
@@ -180,7 +214,6 @@ static int grow(struct client *c) {
     //still needed to do this 
     
 }
-
 
 int main(int argc, char *argv[]) {
 
