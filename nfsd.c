@@ -17,20 +17,8 @@
 #include <sys/stat.h>    // struct stat, fstat, S_ISREG
 #include <stdint.h>      // SIZE_MAX
 
-/*hello manusri. okay, so far, i set up the server so it can start on a specified port, 
-  opened the target directory, and it can like accept multiple client connections using threads,
-  and communicate with clients. i also implemented the message parsing and
-  buffer handling, and like the OK, ER, and TX stuff and rseponses
-  responses. The LI command is also working also lists the
-  files in the directory. so u gotta implement like OP, CL, RE, and WR in the same way
-  so the server can actually open, close, read, and write etc files, and tracking
-  lmk if u got questions but i tried including comments js use chat to understand
-  ts fuckass code. i made a test file i tested all the code alr it should be good 
-  testing for this lab so annoying, at this point of the code we have to test with multiple
-  terminals and stuff like that. chat was very useful for that. 
- */
 
-//fixed values for testing   @anaajesh --> pretty sure all of these match documentation but we can alter for testing purposes
+//fixed values for testing   
 #define MAX_CONNECTIONS 10
 #define BACKLOG 16  //the backlog connections that OS will allow to queue up before refusing new connections
 #define INITIAL_BUFFER_SIZE 1024
