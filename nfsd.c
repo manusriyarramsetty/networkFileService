@@ -596,7 +596,7 @@ static int list_directory(struct client *c) {
         }
 
         // '-' means the file is not currently open
-        listing[len++] = '-';
+        listing[len++] = file_status(entry->d_name);
         listing[len++] = ' ';
 
         memcpy(listing + len, entry->d_name, name_len);
@@ -673,13 +673,8 @@ static void *handle_client(void *arg) {
                 goto cleanup;
             }
 
-            if (strcmp(m.type, "LI") == 0) {
-                if (list_directory(&c) < 0) {
-                    goto cleanup;
-                }
-            } else {
-                printf("Received request: %s\n", m.type);
-                fflush(stdout);
+            if (dispatch(&c, &m) < 0) {
+                goto cleanup;
             }
 
             consume(&c, used);
@@ -688,6 +683,11 @@ static void *handle_client(void *arg) {
     }
 
 cleanup:
+    while (c.nfiles > 0) {
+        close_open(&c, &c.files[c.nfiles - 1]);
+    }
+
+    free(c.files);
     free(c.buffer);
     close(c.sockfd);
 
