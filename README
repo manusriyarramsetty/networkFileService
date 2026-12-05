@@ -1,0 +1,22 @@
+#NetworkFileService
+AUTHORS: Anagha Ajesh (aa3611) and Manusri Yarramsetty (my607)
+
+## Testing Strategy:
+
+To test this project, we tested each command separately before testing how the server handled multiple clients simultaneously, and then we ran a series of commands to make sure the network file service was working properly. 
+
+1. Opening, closing, reading, and writing files
+
+We created test files (a.txt, b.txt, and output.txt(this was created later when testing a command)) inside a test directory called test_files. We tested opening existing files for reading, opening files for writing, reading their contents, and writing new data to them. We also tested creating a new file through the write operation and checked that the contents were written correctly. We used the LI command to list the directory and verify that the files were being tracked and displayed correctly. These tests helped make sure that the OP, CL, RE, WR, and LI commands worked as expected.
+
+2. Error handling and invalid operations
+
+We tested operations that should not be allowed, such as reading from a file opened for writing, writing to a file opened for reading, and closing a file descriptor that was not open. We also tested opening a nonexistent file for reading. These cases helped check that the server properly handled invalid requests and returned the correct error responses instead of allowing operations that should fail.
+
+3. Concurrent clients and file access restrictions
+
+We used multiple terminal windows to connect to the server through separate Python test clients. We tested opening the same file for reading from two different clients to make sure multiple readers could access it simultaneously. We then tested opening a file for writing while another client had it open for reading, as well as trying to open a file for writing from two different clients. The server was expected to reject these requests with the appropriate error codes. We also tested closing files and checking that access became available again afterward. These tests helped verify that the server correctly tracked file access across different clients and that the mutex protected shared file information when multiple threads were running.
+
+4. Connection handling and message communication
+
+We tested connecting multiple clients to the server and sending commands through the Python test client. We also checked that the server returned the correct OK, ER, and TX responses for different operations. This helped verify that the server could communicate with clients correctly and handle multiple requests without requiring a new connection for every command.
